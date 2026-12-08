@@ -10,6 +10,10 @@ from buildstock_query.schema.helpers import gather_params
 from typing import Union
 from collections.abc import Sequence
 from buildstock_query.schema.utilities import DBColType, RestrictTuple, validate_arguments
+from buildstock_query.query_core import (
+    build_geography_clauses_between_aliases,
+    build_geography_clauses_to_baseline,
+)
 from pydantic import Field
 
 logging.basicConfig(level=logging.INFO)
@@ -65,8 +69,15 @@ class BuildStockAggregate:
         ts_group_by = [g for g in group_by if g.name in ts.columns]
         bs_group_by = [g for g in group_by if g.name not in ts.columns]
 
-        # Build column list for subquery
-        must_have_col_names = [self._bsq.building_id_column_name, self._bsq.timestamp_column_name]
+        # Build column list for subquery. On an allocated run the geography columns have to
+        # be in the subquery too: all three joins below need them, and they can only match on
+        # what the alias carries.
+        geography_cols = self._bsq.ts_geography_column_names
+        must_have_col_names = [
+            self._bsq.building_id_column_name,
+            self._bsq.timestamp_column_name,
+            *geography_cols,
+        ]
         must_have_cols = [ts.c[col_name] for col_name in must_have_col_names]
         ts_group_cols = [g for g in ts_group_by if g.name not in must_have_col_names]
         group_col_names = [g.name for g in ts_group_cols]
@@ -76,12 +87,19 @@ class BuildStockAggregate:
         subquery_cols = must_have_cols + ts_group_cols + bs_group_by + enduse_cols
 
         # Create subquery with proper join to baseline table
-        # NOTE: the upgrade path still joins on building id alone. It needs the same
-        # geography clause as the baseline path for allocated runs, but that is left for a
-        # follow-up: it also joins the baseline a second time through the ts_b/ts_u
-        # aliases below, and there is no allocated run with upgrades to verify against yet.
         subquery_base = sa.select(*subquery_cols).select_from(
-            ts.join(base, ts.c[self._bsq.building_id_column_name] == base.c[self._bsq.building_id_column_name])
+            ts.join(
+                base,
+                sa.and_(
+                    ts.c[self._bsq.building_id_column_name] == base.c[self._bsq.building_id_column_name],
+                    *build_geography_clauses_to_baseline(
+                        ts,
+                        base,
+                        self._bsq.db_schema.structure.geography_partition,
+                        self._bsq.db_schema.column_prefix.characteristics,
+                    ),
+                ),
+            )
         )
         ts_b = self._bsq._add_restrict(subquery_base, [[ucol, "0"], *restrict]).alias("ts_b")
         ts_u = self._bsq._add_restrict(subquery_base, [[ucol, upgrade_id], *restrict]).alias("ts_u")
@@ -89,23 +107,31 @@ class BuildStockAggregate:
         # Remap group_by columns to reference the subquery alias
         remapped_group_by = [ts_b.c[g.name] for g in group_by]
 
+        # Pair the baseline and upgrade profiles of one building within one geography. Without
+        # the geography clause a building's profile in one region is differenced against its
+        # profile in another, which is both the wrong saving and counted more than once.
+        bs_up_pairing = sa.and_(
+            ts_b.c[self._bsq.building_id_column_name] == ts_u.c[self._bsq.building_id_column_name],
+            ts_b.c[self._bsq.timestamp_column_name] == ts_u.c[self._bsq.timestamp_column_name],
+            *build_geography_clauses_between_aliases(
+                ts_b, ts_u, self._bsq.db_schema.structure.geography_partition
+            ),
+        )
+        weight_join = sa.and_(
+            ts_b.c[self._bsq.building_id_column_name] == base.c[self._bsq.building_id_column_name],
+            *build_geography_clauses_to_baseline(
+                ts_b,
+                base,
+                self._bsq.db_schema.structure.geography_partition,
+                self._bsq.db_schema.column_prefix.characteristics,
+            ),
+        )
+
         # Create the table join
         if applied_only:
-            tbljoin = ts_b.join(
-                ts_u,
-                sa.and_(
-                    ts_b.c[self._bsq.building_id_column_name] == ts_u.c[self._bsq.building_id_column_name],
-                    ts_b.c[self._bsq.timestamp_column_name] == ts_u.c[self._bsq.timestamp_column_name],
-                ),
-            ).join(base, ts_b.c[self._bsq.building_id_column_name] == base.c[self._bsq.building_id_column_name])
+            tbljoin = ts_b.join(ts_u, bs_up_pairing).join(base, weight_join)
         else:
-            tbljoin = ts_b.outerjoin(
-                ts_u,
-                sa.and_(
-                    ts_b.c[self._bsq.building_id_column_name] == ts_u.c[self._bsq.building_id_column_name],
-                    ts_b.c[self._bsq.timestamp_column_name] == ts_u.c[self._bsq.timestamp_column_name],
-                ),
-            ).join(base, ts_b.c[self._bsq.building_id_column_name] == base.c[self._bsq.building_id_column_name])
+            tbljoin = ts_b.outerjoin(ts_u, bs_up_pairing).join(base, weight_join)
 
         return ts_b, ts_u, tbljoin, remapped_group_by
 

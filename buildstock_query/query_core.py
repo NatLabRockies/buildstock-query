@@ -8,7 +8,7 @@ from sqlalchemy.sql import func as safunc
 from pyathena.pandas.async_cursor import AsyncPandasCursor
 from pyathena.pandas.cursor import PandasCursor
 import os
-from typing import Union, Optional, Literal
+from typing import Any, Union, Optional, Literal
 from collections.abc import Sequence
 import typing
 import time
@@ -26,7 +26,7 @@ from typing import TypedDict, NewType
 from botocore.config import Config
 import urllib3
 from buildstock_query.schema.run_params import RunParams
-from buildstock_query.db_schema.db_schema_model import DBSchema
+from buildstock_query.db_schema.db_schema_model import DBSchema, as_geography_partitions
 from buildstock_query.schema.utilities import (
     DBColType,
     SACol,
@@ -57,7 +57,7 @@ def build_ts_baseline_join_condition(
     bs_table: sa.Table,
     ts_table: sa.Table,
     building_id_column: str,
-    geography_partition: Optional[str] = None,
+    geography_partition: Any = None,
     characteristics_prefix: str = "",
 ):
     """Build the ON clause joining the timeseries table to the baseline table.
@@ -69,48 +69,55 @@ def build_ts_baseline_join_condition(
     once per geography as well. Matching on building id alone then pairs every geography's
     timeseries with every geography's weight, inflating each geography's totals.
 
+    A run can be partitioned on more than one such column, and every one of them has to be
+    in the join. Matching on a subset is no safer than matching on none: a run partitioned
+    by state and by GEA emissions region, where each building falls in one state but many
+    span two or three regions, comes out inflated by exactly as much when matched on state
+    as when matched on building id alone.
+
     Args:
         bs_table: the baseline table.
         ts_table: the timeseries table.
         building_id_column: name of the building id column, present in both tables.
-        geography_partition: name of the geography column in the timeseries table, when
-            the baseline holds one row per (building, geography). None for the usual
-            one-row-per-building publications.
+        geography_partition: the geography columns, as a name, a list of names, or
+            GeographyPartition pairs. Empty or None for the usual one-row-per-building
+            publications.
         characteristics_prefix: prefix the baseline puts on characteristic columns, used
-            to find the baseline's copy of the geography column (e.g. "in." -> "in.state").
+            to find the baseline's copy of a geography column whose pair gives no explicit
+            baseline name (e.g. "in." -> "in.state").
 
     Returns:
         A SQLAlchemy boolean clause for the join.
 
     Raises:
-        QueryException: if geography_partition is set but the column is missing from
-            either table. Falling back to a building-id join would silently inflate every
-            result, so this is raised rather than warned about.
+        QueryException: if a geography column is missing from either table. Falling back
+            to a building-id join would silently inflate every result, so this is raised
+            rather than warned about.
     """
     condition = bs_table.c[building_id_column] == ts_table.c[building_id_column]
-    if not geography_partition:
+    partitions = as_geography_partitions(geography_partition)
+    if not partitions:
         return condition
 
-    bs_geography_column = f"{characteristics_prefix}{geography_partition}"
-    missing = [
-        name
-        for name, table in ((bs_geography_column, bs_table), (geography_partition, ts_table))
-        if name not in table.c
-    ]
-    if missing:
-        raise QueryException(
-            f"db_schema sets structure.geography_partition to '{geography_partition}', but "
-            f"{', '.join(missing)} is missing from the table it should be in. The join would "
-            "silently double count, so it is refused. Unset geography_partition if this run "
-            "has one baseline row per building."
+    clauses = [condition]
+    for partition in partitions:
+        ts_name = partition.timeseries_column
+        if ts_name not in ts_table.c:
+            raise QueryException(
+                f"db_schema sets structure.geography_partition to include '{ts_name}', but the "
+                "timeseries table has no such column. The join would silently double count, so "
+                "it is refused. Drop that entry if this run has one baseline row per building."
+            )
+        clauses.append(
+            baseline_geography_expression(bs_table, partition, characteristics_prefix) == ts_table.c[ts_name]
         )
-    return sa.and_(condition, bs_table.c[bs_geography_column] == ts_table.c[geography_partition])
+    return sa.and_(*clauses)
 
 
 def build_ts_sample_key(
     ts_table: sa.Table,
     building_id_column: str,
-    geography_partition: Optional[str] = None,
+    geography_partition: Any = None,
 ):
     """Build the expression identifying one timeseries profile in the timeseries table.
 
@@ -124,26 +131,88 @@ def build_ts_sample_key(
     Args:
         ts_table: the timeseries table.
         building_id_column: name of the building id column.
-        geography_partition: name of the geography column in the timeseries table, when
-            the run is allocated across geographies. None for the usual publications.
+        geography_partition: the geography columns in the timeseries table, as a name, a
+            list of names, or GeographyPartition pairs. Empty or None for the usual
+            publications.
 
     Returns:
         The building id column itself when there is no partition, otherwise a string
-        expression combining building id and geography.
+        expression combining building id and every geography column.
     """
     bldgid_column = ts_table.c[building_id_column]
-    if not geography_partition:
+    partitions = as_geography_partitions(geography_partition)
+    if not partitions:
         return bldgid_column
-    if geography_partition not in ts_table.c:
+
+    parts: list[Any] = [sa.cast(bldgid_column, sa.String)]
+    for partition in partitions:
+        ts_name = partition.timeseries_column
+        if ts_name not in ts_table.c:
+            raise QueryException(
+                f"db_schema sets structure.geography_partition to include '{ts_name}', but the "
+                "timeseries table has no such column."
+            )
+        parts.extend([sa.literal("|"), sa.cast(ts_table.c[ts_name], sa.String)])
+    return safunc.concat(*parts)
+
+
+def baseline_geography_expression(bs_table: sa.Table, partition, characteristics_prefix: str = ""):
+    """The baseline side of one geography join clause, formatted to match the partition.
+
+    A partition value has to work as a directory name, so the publication slugs it: the
+    timeseries is partitioned on "northern_grid_east" where the baseline says "Northern Grid
+    East". Comparing the two raw columns matches nothing at all, which is a silent zero
+    rather than a loud error, so the pair says which formatting to undo.
+    """
+    bs_name = partition.baseline_name(characteristics_prefix)
+    if bs_name not in bs_table.c:
         raise QueryException(
-            f"db_schema sets structure.geography_partition to '{geography_partition}', but the "
-            "timeseries table has no such column."
+            f"db_schema sets structure.geography_partition to include "
+            f"'{partition.timeseries_column}', but the baseline has no '{bs_name}'. The join "
+            "would silently double count, so it is refused."
         )
-    return safunc.concat(
-        sa.cast(bldgid_column, sa.String),
-        sa.literal("|"),
-        sa.cast(ts_table.c[geography_partition], sa.String),
-    )
+    column = bs_table.c[bs_name]
+    if partition.baseline_value_format == "lower_snake":
+        return safunc.lower(safunc.replace(column, sa.literal(" "), sa.literal("_")))
+    return column
+
+
+def ts_geography_columns(geography_partition: Any = None) -> list[str]:
+    """The timeseries column names the geography partition covers, in order.
+
+    The upgrade path selects the timeseries into subqueries and then joins those aliases to
+    each other and to the baseline. Every one of those joins needs the same geography match
+    the baseline path makes, so the columns have to be carried into the subquery first.
+    """
+    return [partition.timeseries_column for partition in as_geography_partitions(geography_partition)]
+
+
+def build_geography_clauses_between_aliases(left, right, geography_partition: Any = None) -> list:
+    """Match two timeseries subquery aliases on geography as well as building and time.
+
+    Without this the baseline and upgrade profiles of one building are paired across
+    geographies: on a run partitioned by GEA region, a building's ercot baseline profile
+    would be differenced against its spp_south upgrade profile.
+    """
+    return [left.c[name] == right.c[name] for name in ts_geography_columns(geography_partition)]
+
+
+def build_geography_clauses_to_baseline(
+    ts_alias,
+    bs_table: sa.Table,
+    geography_partition: Any = None,
+    characteristics_prefix: str = "",
+) -> list:
+    """Match a timeseries subquery alias to the baseline on geography.
+
+    The alias carries the timeseries spelling of each column; the baseline may spell the
+    same thing differently, which is why the pair rather than the name is consulted.
+    """
+    return [
+        ts_alias.c[partition.timeseries_column]
+        == baseline_geography_expression(bs_table, partition, characteristics_prefix)
+        for partition in as_geography_partitions(geography_partition)
+    ]
 
 
 ExeId = NewType("ExeId", str)
@@ -306,6 +375,11 @@ class QueryCore:
         self.bs_table, self.ts_table, self.up_table = self._get_tables(self.table_name)
 
         self.bs_bldgid_column = self.bs_table.c[self.building_id_column_name]
+        # The timeseries spelling of each geography column, for the upgrade path, which has
+        # to select them into its subqueries before it can join on them. Empty unless the
+        # run is allocated across geographies, and set even without a timeseries table so
+        # callers need not guard on it.
+        self.ts_geography_column_names: list[str] = []
         if self.ts_table is not None:
             self.timestamp_column = self.ts_table.c[self.timestamp_column_name]
             self.ts_bldgid_column = self.ts_table.c[self.building_id_column_name]
@@ -321,6 +395,7 @@ class QueryCore:
                 geography_partition=self.db_schema.structure.geography_partition,
                 characteristics_prefix=self.db_schema.column_prefix.characteristics,
             )
+            self.ts_geography_column_names = ts_geography_columns(self.db_schema.structure.geography_partition)
         if self.up_table is not None:
             self.up_bldgid_column = self.up_table.c[self.building_id_column_name]
         self.sample_wt = self._get_sample_weight(self.sample_weight)

@@ -8,6 +8,10 @@ import sqlalchemy as sa
 from typing import Union
 from collections.abc import Sequence
 from buildstock_query.schema.utilities import AnyColType, RestrictTuple
+from buildstock_query.query_core import (
+    build_geography_clauses_between_aliases,
+    build_geography_clauses_to_baseline,
+)
 from pydantic import Field
 from typing_extensions import deprecated
 
@@ -41,27 +45,43 @@ class BuildStockSavings:
         ts = self._bsq.ts_table
         base = self._bsq.bs_table
         sa_ts_cols = [ts.c[self._bsq.building_id_column_name], ts.c[self._bsq.timestamp_column_name], *ts_group_by]
+        # On an allocated run both joins below match on geography, so the aliases have to
+        # carry those columns. Skip any the caller already grouped by, or the select would
+        # name the same column twice.
+        grouped_names = {getattr(g, "name", None) for g in ts_group_by}
+        sa_ts_cols.extend(
+            ts.c[name] for name in self._bsq.ts_geography_column_names if name not in grouped_names
+        )
         sa_ts_cols.extend(enduses)
         ucol = self._bsq._ts_upgrade_col
         ts_b = self._bsq._add_restrict(sa.select(*sa_ts_cols), [[ucol, ("0")], *restrict]).alias("ts_b")
         ts_u = self._bsq._add_restrict(sa.select(*sa_ts_cols), [[ucol, (upgrade_id)], *restrict]).alias("ts_u")
 
+        # Pair the baseline and upgrade profiles of one building within one geography, then
+        # take the weight from the baseline row for that same geography. Without the
+        # geography clauses a building's profile in one region is differenced against its
+        # profile in another and paired with every geography's weight.
+        bs_up_pairing = sa.and_(
+            ts_b.c[self._bsq.building_id_column_name] == ts_u.c[self._bsq.building_id_column_name],
+            ts_b.c[self._bsq.timestamp_column_name] == ts_u.c[self._bsq.timestamp_column_name],
+            *build_geography_clauses_between_aliases(
+                ts_b, ts_u, self._bsq.db_schema.structure.geography_partition
+            ),
+        )
+        weight_join = sa.and_(
+            ts_b.c[self._bsq.building_id_column_name] == base.c[self._bsq.building_id_column_name],
+            *build_geography_clauses_to_baseline(
+                ts_b,
+                base,
+                self._bsq.db_schema.structure.geography_partition,
+                self._bsq.db_schema.column_prefix.characteristics,
+            ),
+        )
+
         if applied_only:
-            tbljoin = ts_b.join(
-                ts_u,
-                sa.and_(
-                    ts_b.c[self._bsq.building_id_column_name] == ts_u.c[self._bsq.building_id_column_name],
-                    ts_b.c[self._bsq.timestamp_column_name] == ts_u.c[self._bsq.timestamp_column_name],
-                ),
-            ).join(base, ts_b.c[self._bsq.building_id_column_name] == base.c[self._bsq.building_id_column_name])
+            tbljoin = ts_b.join(ts_u, bs_up_pairing).join(base, weight_join)
         else:
-            tbljoin = ts_b.outerjoin(
-                ts_u,
-                sa.and_(
-                    ts_b.c[self._bsq.building_id_column_name] == ts_u.c[self._bsq.building_id_column_name],
-                    ts_b.c[self._bsq.timestamp_column_name] == ts_u.c[self._bsq.timestamp_column_name],
-                ),
-            ).join(base, ts_b.c[self._bsq.building_id_column_name] == base.c[self._bsq.building_id_column_name])
+            tbljoin = ts_b.outerjoin(ts_u, bs_up_pairing).join(base, weight_join)
         return ts_b, ts_u, tbljoin
 
     @validate_arguments
